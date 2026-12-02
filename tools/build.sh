@@ -103,7 +103,12 @@ cdep() {
 	if is_done "dep-$name"; then return; fi
 	log "dependency $name ($ref)"
 	rm -rf "$XTC/src/$name"
-	git clone -q --depth 1 -b "$ref" "https://github.com/$repo.git" "$XTC/src/$name"
+	git -c advice.detachedHead=false clone -q --depth 1 -b "$ref" "https://github.com/$repo.git" "$XTC/src/$name"
+	if [ "$name" = opusfile ]; then
+		# a shallow clone has no tags for its version detection
+		rm -rf "$XTC/src/$name/.git"
+		echo 'PACKAGE_VERSION="0.12.1"' > "$XTC/src/$name/package_version"
+	fi
 	cmake -S "$XTC/src/$name" -B "$XTC/src/$name/xb" -GNinja -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" \
 		-DCMAKE_INSTALL_PREFIX="$PREFIX" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF "$@" > /dev/null
 	cmake --build "$XTC/src/$name/xb" -j"$JOBS" > /dev/null
