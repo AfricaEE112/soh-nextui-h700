@@ -1,0 +1,56 @@
+name: build
+
+# Every push builds the NextUI pak (about an hour: Ship of Harkinian is big).
+# When VERSION on main names a version that has no release yet, the zips are
+# published as a new GitHub release (tag v<VERSION>).
+on:
+  push:
+    paths-ignore: ['**.md']
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libusb-dev libusb-1.0-0-dev libsdl2-dev libsdl2-net-dev libpng-dev \
+            libglew-dev nlohmann-json3-dev libtinyxml2-dev libspdlog-dev ninja-build libogg-dev libopus-dev \
+            opus-tools libopusfile-dev libvorbis-dev libespeak-ng-dev libzip-dev zipcmp zipmerge ziptool \
+            git cmake lsb-release libgles-dev libegl-dev libasound2-dev llvm zip
+          pip install ziglang
+      - name: Cache zig
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/zig
+          key: zig-${{ runner.os }}-${{ hashFiles('UPSTREAM', 'patches/**') }}
+          restore-keys: zig-${{ runner.os }}-
+      - name: Build
+        run: tools/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Ship-of-Harkinian-NextUI-h700
+          path: dist/*.zip
+      - name: Publish release for a new VERSION
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v$(tr -d ' \n' < VERSION)"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists, nothing to publish."
+            exit 0
+          fi
+          NOTES=""
+          [ -f "release-notes/$TAG.md" ] && NOTES="release-notes/$TAG.md"
+          if [ -n "$NOTES" ]; then
+            gh release create "$TAG" dist/*.zip --target "$GITHUB_SHA" --title "$TAG" --notes-file "$NOTES"
+          else
+            gh release create "$TAG" dist/*.zip --target "$GITHUB_SHA" --title "$TAG" --generate-notes
+          fi

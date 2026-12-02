@@ -1,0 +1,8 @@
+# Pinned upstream sources (tools/build.sh reads these)
+SHIPWRIGHT_REPO=https://github.com/HarbourMasters/Shipwright.git
+SHIPWRIGHT_COMMIT=5b388a253f3e234e380d18f5db2a2b366b63f26e
+SOH_VERSION=9.3.1
+# NextUI's own SDL2 (mali-fbdev) — we build the same one to link against
+SDL_REPO=https://github.com/JohnnyonFlame/SDL-malifbdev-rot.git
+SDL_COMMIT=d4a7d7503524cc469fe775242f3f925d4dd56c88
+H700_TOOLCHAIN_REPO=https://github.com/LoveRetro/h700-toolchain.git

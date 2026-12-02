@@ -1,0 +1,410 @@
+diff --git a/soh/CMakeLists.txt b/soh/CMakeLists.txt
+index f356d214..46637d86 100644
+--- a/soh/CMakeLists.txt
++++ b/soh/CMakeLists.txt
+@@ -301,6 +301,10 @@ find_package(SDL2)
+ set(SDL2-INCLUDE ${SDL2_INCLUDE_DIRS})
+ 
+ find_package(SDL2_net)
++if(TARGET SDL2_net::SDL2_net-static AND NOT TARGET SDL2_net::SDL2_net)
++    add_library(SDL2_net::SDL2_net INTERFACE IMPORTED)
++    set_target_properties(SDL2_net::SDL2_net PROPERTIES INTERFACE_LINK_LIBRARIES SDL2_net::SDL2_net-static)
++endif()
+ 
+ if(NOT SDL2_net_FOUND)
+     message(STATUS "SDL2_net not found (it's possible the version installed is too old).")
+diff --git a/soh/soh/OTRGlobals.cpp b/soh/soh/OTRGlobals.cpp
+index 8cda418c..748a9908 100644
+--- a/soh/soh/OTRGlobals.cpp
++++ b/soh/soh/OTRGlobals.cpp
+@@ -117,6 +117,287 @@
+ #include "soh/ShipInit.hpp"
+ #include "soh/SohGui/SohModals.h"
+ 
++// ---- Handheld (Anbernic H700 / NextUI) support -------------------------------
++// Enabled by the launcher with SOH_HANDHELD=1. Gives a default pad layout that
++// works without analog sticks and a pad-only way to open the menu and quit.
++#include "libultraship/controller/controldevice/controller/mapping/ControllerDefaultMappings.h"
++#include <SDL2/SDL.h>
++#include "ship/audio/Audio.h"
++static bool SohHandheldMode() {
++    static int mode = -1;
++    if (mode < 0) {
++        const char* env = getenv("SOH_HANDHELD");
++        mode = (env != nullptr && env[0] != '\0' && env[0] != '0') ? 1 : 0;
++    }
++    return mode == 1;
++}
++
++static uint32_t sSohRenderedFrames = 0;
++static_assert(BTN_A == 0x8000 && BTN_START == 0x1000, "N64 button macros clobbered");
++static std::shared_ptr<Ship::ControllerDefaultMappings> SohHandheldDefaultMappings() {
++    using namespace Ship;
++    // SDL positions: A = south (labelled B), B = east (labelled A),
++    // X = west (labelled Y), Y = north (labelled X).
++    std::unordered_map<CONTROLLERBUTTONS_T, std::unordered_set<SDL_GameControllerButton>> buttons = {
++        { BTN_A, { SDL_CONTROLLER_BUTTON_B } },
++        { BTN_B, { SDL_CONTROLLER_BUTTON_A } },
++        { BTN_CLEFT, { SDL_CONTROLLER_BUTTON_X } },
++        { BTN_CDOWN, { SDL_CONTROLLER_BUTTON_Y } },
++        { BTN_Z, { SDL_CONTROLLER_BUTTON_LEFTSHOULDER } },
++        { BTN_R, { SDL_CONTROLLER_BUTTON_RIGHTSHOULDER } },
++        { BTN_START, { SDL_CONTROLLER_BUTTON_START } },
++        // D-pad also feeds the N64 D-pad bits (unused by the vanilla game) so ocarina notes work on it.
++        { BTN_DUP, { SDL_CONTROLLER_BUTTON_DPAD_UP } },
++        { BTN_DDOWN, { SDL_CONTROLLER_BUTTON_DPAD_DOWN } },
++        { BTN_DLEFT, { SDL_CONTROLLER_BUTTON_DPAD_LEFT } },
++        { BTN_DRIGHT, { SDL_CONTROLLER_BUTTON_DPAD_RIGHT } },
++        // Menu button: hold to walk slowly (speed modifier).
++        { BTN_CUSTOM_MODIFIER1, { SDL_CONTROLLER_BUTTON_GUIDE } },
++    };
++    std::unordered_map<StickIndex, std::vector<std::pair<Direction, SDL_GameControllerButton>>> dpadStick = {
++        { LEFT_STICK,
++          { { LEFT, SDL_CONTROLLER_BUTTON_DPAD_LEFT },
++            { RIGHT, SDL_CONTROLLER_BUTTON_DPAD_RIGHT },
++            { UP, SDL_CONTROLLER_BUTTON_DPAD_UP },
++            { DOWN, SDL_CONTROLLER_BUTTON_DPAD_DOWN } } },
++    };
++    std::unordered_map<CONTROLLERBUTTONS_T, std::vector<std::pair<SDL_GameControllerAxis, int32_t>>> axisButtons = {
++        { BTN_CUP, { { SDL_CONTROLLER_AXIS_TRIGGERLEFT, 1 }, { SDL_CONTROLLER_AXIS_RIGHTY, -1 } } },
++        { BTN_CRIGHT, { { SDL_CONTROLLER_AXIS_TRIGGERRIGHT, 1 }, { SDL_CONTROLLER_AXIS_RIGHTX, 1 } } },
++        { BTN_CLEFT, { { SDL_CONTROLLER_AXIS_RIGHTX, -1 } } },
++        { BTN_CDOWN, { { SDL_CONTROLLER_AXIS_RIGHTY, 1 } } },
++    };
++    return std::make_shared<LUS::ControllerDefaultMappings>(
++        std::unordered_map<CONTROLLERBUTTONS_T, std::unordered_set<KbScancode>>(),
++        std::unordered_map<StickIndex, std::vector<std::pair<Direction, KbScancode>>>(), buttons, dpadStick,
++        axisButtons,
++        std::unordered_map<StickIndex,
++                           std::vector<std::pair<Direction, std::pair<SDL_GameControllerAxis, int32_t>>>>());
++}
++
++// Lid close / power button -> suspend like NextUI does (audio closed across suspend).
++#if defined(__linux__) && !defined(__ANDROID__)
++#include <atomic>
++#include <thread>
++#include <fcntl.h>
++#include <poll.h>
++#include <unistd.h>
++#include <sys/ioctl.h>
++// linux/input.h defines BTN_A/BTN_B/BTN_Z/BTN_START too; keep libultra's N64 values.
++#pragma push_macro("BTN_A")
++#pragma push_macro("BTN_B")
++#pragma push_macro("BTN_Z")
++#pragma push_macro("BTN_START")
++#undef BTN_A
++#undef BTN_B
++#undef BTN_Z
++#undef BTN_START
++#include <linux/input.h>
++#undef BTN_A
++#undef BTN_B
++#undef BTN_Z
++#undef BTN_START
++#pragma pop_macro("BTN_A")
++#pragma pop_macro("BTN_B")
++#pragma pop_macro("BTN_Z")
++#pragma pop_macro("BTN_START")
++#define SOH_HALLKEY "/sys/class/power_supply/axp2202-battery/hallkey"
++static std::atomic<bool> sSohSleepRequested{ false };
++static std::atomic<uint32_t> sSohIgnorePowerUntil{ 0 };
++
++static int SohReadIntFile(const char* path, int def) {
++    FILE* f = fopen(path, "r");
++    if (f == nullptr) {
++        return def;
++    }
++    int v = def;
++    if (fscanf(f, "%d", &v) != 1) {
++        v = def;
++    }
++    fclose(f);
++    return v;
++}
++
++static void SohWriteStrFile(const char* path, const char* v) {
++    FILE* f = fopen(path, "w");
++    if (f != nullptr) {
++        fputs(v, f);
++        fclose(f);
++    }
++}
++
++static void SohHandheldWatcher() {
++    std::vector<int> fds;
++    for (int i = 0; i < 16; i++) {
++        char path[64];
++        snprintf(path, sizeof(path), "/dev/input/event%d", i);
++        int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
++        if (fd < 0) {
++            continue;
++        }
++        unsigned long keybits[(KEY_MAX + 1) / (8 * sizeof(long)) + 1] = { 0 };
++        ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(keybits)), keybits);
++        if ((keybits[KEY_POWER / (8 * sizeof(long))] >> (KEY_POWER % (8 * sizeof(long)))) & 1) {
++            fds.push_back(fd);
++        } else {
++            close(fd);
++        }
++    }
++    SPDLOG_INFO("Handheld: watching {} power input device(s), lid sensor {}", fds.size(),
++                access(SOH_HALLKEY, R_OK) == 0 ? "found" : "missing");
++    int lastLid = -1;
++    std::vector<struct pollfd> pfds;
++    for (int fd : fds) {
++        pfds.push_back({ fd, POLLIN, 0 });
++    }
++    while (true) {
++        if (pfds.empty()) {
++            usleep(200 * 1000);
++        } else {
++            poll(pfds.data(), pfds.size(), 200);
++        }
++        for (int fd : fds) {
++            struct input_event ev[16];
++            ssize_t r;
++            while ((r = read(fd, ev, sizeof(ev))) > 0) {
++                for (int k = 0; k < (int)(r / sizeof(struct input_event)); k++) {
++                    if (ev[k].type == EV_KEY && ev[k].code == KEY_POWER && ev[k].value == 0 &&
++                        SDL_GetTicks() > sSohIgnorePowerUntil.load()) {
++                        sSohSleepRequested = true;
++                    }
++                }
++            }
++        }
++        if (access(SOH_HALLKEY, R_OK) == 0) {
++            int lid = SohReadIntFile(SOH_HALLKEY, 1);
++            if (lastLid == 1 && lid == 0) {
++                sSohSleepRequested = true;
++            }
++            lastLid = lid;
++        }
++    }
++}
++
++static void SohHandheldStartWatcher() {
++    std::thread(SohHandheldWatcher).detach();
++}
++
++static void SohHandheldDoSleep() {
++    SPDLOG_INFO("Handheld: going to sleep");
++    auto audio = Ship::Context::GetRawInstance()->GetAudio();
++    // An ALSA PCM left open across suspend breaks audio on H700; close it like NextUI.
++    SDL_QuitSubSystem(SDL_INIT_AUDIO);
++    SohWriteStrFile("/sys/class/graphics/fb0/blank", "1");
++    sync();
++    std::string script;
++    const char* custom = getenv("SOH_SUSPEND_CMD");
++    const char* sys = getenv("SYSTEM_PATH");
++    if (custom != nullptr && custom[0] != '\0') {
++        script = custom;
++    } else if (sys != nullptr && access((std::string(sys) + "/bin/suspend").c_str(), X_OK) == 0) {
++        script = std::string(sys) + "/bin/suspend";
++    } else if (access("/mnt/SDCARD/.system/h700/bin/suspend", X_OK) == 0) {
++        script = "/mnt/SDCARD/.system/h700/bin/suspend";
++    }
++    if (!script.empty()) {
++        int r = system(script.c_str());
++        SPDLOG_INFO("Handheld: suspend script returned {}", r);
++    } else {
++        SPDLOG_INFO("Handheld: no suspend script, using /sys/power/state");
++        do {
++            SohWriteStrFile("/sys/power/state", "mem");
++            SDL_Delay(500);
++        } while (access(SOH_HALLKEY, R_OK) == 0 && SohReadIntFile(SOH_HALLKEY, 1) == 0);
++    }
++    SohWriteStrFile("/sys/class/graphics/fb0/blank", "0");
++    sSohIgnorePowerUntil = SDL_GetTicks() + 1500;
++    sSohSleepRequested = false;
++    if (audio != nullptr && audio->GetAudioPlayer() != nullptr) {
++        for (int tries = 0; tries < 10; tries++) {
++            if (audio->GetAudioPlayer()->Init()) {
++                break;
++            }
++            SDL_Delay(200);
++        }
++    }
++    SDL_FlushEvents(SDL_FIRSTEVENT, SDL_LASTEVENT);
++    SPDLOG_INFO("Handheld: resumed");
++}
++#else
++static void SohHandheldStartWatcher() {
++}
++#endif
++
++// Select+Start quits (held ~0.5 s). Polled once per frame.
++static void SohHandheldPollHotkeys() {
++    if (!SohHandheldMode()) {
++        return;
++    }
++    static int comboFrames = 0;
++    // Performance log: game frames per second every 10 s, plus memory / CPU state.
++    static uint32_t statStart = 0;
++    static uint32_t statFrames = 0;
++    static uint32_t statLast = 0;
++    static uint32_t statWorst = 0;
++    uint32_t now = SDL_GetTicks();
++    if (statStart == 0) {
++        statStart = statLast = now;
++    }
++    statFrames++;
++    if (now - statLast > statWorst) {
++        statWorst = now - statLast;
++    }
++    statLast = now;
++    if (now - statStart >= 10000) {
++        long rssPages = 0;
++        FILE* f = fopen("/proc/self/statm", "r");
++        if (f != nullptr) {
++            long dummy;
++            if (fscanf(f, "%ld %ld", &dummy, &rssPages) != 2) {
++                rssPages = 0;
++            }
++            fclose(f);
++        }
++        int temp = SohReadIntFile("/sys/class/thermal/thermal_zone0/temp", -1);
++        int freq = SohReadIntFile("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq", -1);
++        SPDLOG_INFO("Handheld: game {:.1f} fps, drawn {:.1f} fps (target {}), slowest tick {} ms, RSS {} MB, "
++                    "CPU {} MHz, temp {} C",
++                    statFrames * 1000.0f / (now - statStart), sSohRenderedFrames * 1000.0f / (now - statStart),
++                    OTRGlobals::Instance->GetInterpolationFPS(), statWorst, rssPages * 4 / 1024, freq / 1000,
++                    temp / 1000);
++        sSohRenderedFrames = 0;
++        statStart = now;
++        statFrames = 0;
++        statWorst = 0;
++    }
++    bool combo = false;
++    for (int i = 0; i < SDL_NumJoysticks(); i++) {
++        if (!SDL_IsGameController(i)) {
++            continue;
++        }
++        SDL_GameController* gc = SDL_GameControllerFromInstanceID(SDL_JoystickGetDeviceInstanceID(i));
++        if (gc == nullptr) {
++            continue;
++        }
++        if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_BACK) &&
++            SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_START)) {
++            combo = true;
++        }
++    }
++#if defined(__linux__) && !defined(__ANDROID__)
++    if (sSohSleepRequested) {
++        SohHandheldDoSleep();
++        return;
++    }
++#endif
++    comboFrames = combo ? comboFrames + 1 : 0;
++    if (comboFrames == 10) {
++        SPDLOG_INFO("Handheld: Select+Start, quitting");
++        Ship::Context::GetRawInstance()->GetWindow()->Close();
++    }
++}
++// ------------------------------------------------------------------------------
++
+ #ifdef _MSC_VER
+ #define strdup _strdup
+ #endif
+@@ -287,7 +568,7 @@ OTRGlobals::OTRGlobals() {
+     context->InitConfiguration();
+     context->InitConsoleVariables();
+ 
+-    auto controlDeck = std::make_shared<LUS::ControlDeck>(std::vector<CONTROLLERBUTTONS_T>({
++    std::vector<CONTROLLERBUTTONS_T> sohAdditionalBitmasks({
+         BTN_CUSTOM_MODIFIER1,
+         BTN_CUSTOM_MODIFIER2,
+         BTN_CUSTOM_OCARINA_NOTE_D4,
+@@ -298,11 +579,60 @@ OTRGlobals::OTRGlobals() {
+         BTN_CUSTOM_OCARINA_DISABLE_SONGS,
+         BTN_CUSTOM_OCARINA_PITCH_UP,
+         BTN_CUSTOM_OCARINA_PITCH_DOWN,
+-    }));
++    });
++    static_assert(BTN_A == 0x8000 && BTN_START == 0x1000, "N64 button macros clobbered");
++    std::shared_ptr<LUS::ControlDeck> controlDeck;
++    if (SohHandheldMode()) {
++        controlDeck = std::make_shared<LUS::ControlDeck>(
++            sohAdditionalBitmasks, SohHandheldDefaultMappings(),
++            std::unordered_map<CONTROLLERBUTTONS_T, std::string>({
++                { BTN_A, "A" }, { BTN_B, "B" }, { BTN_L, "L" }, { BTN_R, "R" }, { BTN_Z, "Z" },
++                { BTN_START, "Start" }, { BTN_CLEFT, "CLeft" }, { BTN_CRIGHT, "CRight" }, { BTN_CUP, "CUp" },
++                { BTN_CDOWN, "CDown" }, { BTN_DLEFT, "DLeft" }, { BTN_DRIGHT, "DRight" }, { BTN_DUP, "DUp" },
++                { BTN_DDOWN, "DDown" } }));
++        // The pad's Select button (ImGui GamepadBack) opens the menu only with controller navigation on.
++        CVarSetInteger(CVAR_IMGUI_CONTROLLER_NAV, 1);
++        // Handheld defaults, only when the user has not chosen otherwise.
++        if (CVarGetInteger(CVAR_SETTING("CustomOcarina.Dpad"), -1) == -1) {
++            CVarSetInteger(CVAR_SETTING("CustomOcarina.Dpad"), 1);
++        }
++        if (CVarGetInteger(CVAR_SETTING("CustomOcarina.NoStickBend"), -1) == -1) {
++            CVarSetInteger(CVAR_SETTING("CustomOcarina.NoStickBend"), 1);
++        }
++        // Measured on the RG SP (H700): 40 fps keeps game logic at full speed in Kokiri Forest.
++        if (CVarGetInteger(CVAR_SETTING("InterpolationFPS"), -1) == -1) {
++            CVarSetInteger(CVAR_SETTING("InterpolationFPS"), 40);
++        }
++        if (CVarGetFloat(CVAR_CHEAT("SpeedModifier.Value"), -1.0f) == -1.0f) {
++            CVarSetFloat(CVAR_CHEAT("SpeedModifier.Value"), 0.5f);
++            CVarSetInteger(CVAR_CHEAT("SpeedModifier.DoesntChangeJump"), 1);
++        }
++        SohHandheldStartWatcher();
++    } else {
++        controlDeck = std::make_shared<LUS::ControlDeck>(sohAdditionalBitmasks);
++    }
+     context->InitControlDeck(controlDeck);
+     context->InitResourceManager({ portArchivePath }, {}, 3, true);
+     context->InitConsole();
+ 
++    if (SohHandheldMode()) {
++        // Fill the handheld's panel exactly: window size = current display mode, at 0,0.
++        if (SDL_WasInit(SDL_INIT_VIDEO) == 0) {
++            SDL_InitSubSystem(SDL_INIT_VIDEO);
++        }
++        SDL_DisplayMode mode;
++        if (SDL_GetDesktopDisplayMode(0, &mode) == 0 && mode.w > 0 && mode.h > 0) {
++            SPDLOG_INFO("Handheld: display {}x{} @{}Hz", mode.w, mode.h, mode.refresh_rate);
++            auto config = context->GetConfig();
++            config->SetInt("Window.Width", mode.w);
++            config->SetInt("Window.Height", mode.h);
++            config->SetInt("Window.PositionX", 0);
++            config->SetInt("Window.PositionY", 0);
++            config->SetBool("Window.Fullscreen.Enabled", false);
++        } else {
++            SPDLOG_INFO("Handheld: could not query display mode: {}", SDL_GetError());
++        }
++    }
+     auto sohInputEditorWindow =
+         std::make_shared<SohInputEditorWindow>(CVAR_WINDOW("ControllerConfiguration"), "Configure Controller");
+     sohFast3dWindow =
+@@ -1690,6 +2020,7 @@ extern "C" uint64_t GetUnixTimestamp() {
+ }
+ 
+ extern "C" void Graph_StartFrame() {
++    SohHandheldPollHotkeys();
+     auto gui = std::dynamic_pointer_cast<Fast::Fast3dGui>(Ship::Context::GetRawInstance()->GetWindow()->GetGui());
+ #ifndef __WIIU__
+     using Ship::KbScancode;
+@@ -1816,6 +2147,7 @@ void RunCommands(Gfx* Commands, int time, int step, int denom, int count) {
+         FrameInterpolation_UpdateSkinnedVertices(interpolationStep);
+         intp->mInterpolationT = interpolationStep;
+         wnd->DrawAndRunGraphicsCommands(Commands, mtx_replacements);
++        sSohRenderedFrames++;
+         intp->mInterpolationIndex++;
+     }
+     ImGui::PopStyleColor();
+diff --git a/soh/src/code/code_800EC960.c b/soh/src/code/code_800EC960.c
+index a118f338..80ee6ca8 100644
+--- a/soh/src/code/code_800EC960.c
++++ b/soh/src/code/code_800EC960.c
+@@ -1482,6 +1482,11 @@ void AudioOcarina_ReadControllerInput(void) {
+     sOcarinaInputButtonPrev = ocarinaInputButtonPrev;
+     sOcarinaInputStickAdj.x = input->rel.stick_x;
+     sOcarinaInputStickAdj.y = input->rel.stick_y;
++    // Handheld: the D-pad drives both the stick and the notes, so ignore stick pitch bend.
++    if (CVarGetInteger(CVAR_SETTING("CustomOcarina.NoStickBend"), 0)) {
++        sOcarinaInputStickAdj.x = 0;
++        sOcarinaInputStickAdj.y = 0;
++    }
+ 
+     // SoH
+     s8 rstick_x = input->cur.right_stick_x;

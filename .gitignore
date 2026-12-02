@@ -1,0 +1,9 @@
+/work/
+/dist/
+*.z64
+*.n64
+*.v64
+*.o2r
+*.otr
+*.bps
+__pycache__/
