@@ -113,16 +113,40 @@ if [ ! -f shipofharkinian.json ]; then
 EOF
 fi
 
-# ---- performance: same governor handling as the other standalone paks ------
-GOV=/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor
-OLD_GOV="$(cat "$GOV" 2>/dev/null)"
-echo performance > "$GOV" 2>/dev/null
+# ---- memory preparation ------------------------------------------------------
+# 1 GB and no swap: flush the file cache and compact memory before start, so the GPU driver
+# finds the big contiguous blocks it needs for screen buffers. NextUI already runs the CPU at
+# its top clock (governor "performance"), so the governors are left alone. An empty file named
+# "no-tuning" in the pak folder (or SOH_TUNING=0) skips this step.
+[ -f "$PAK/no-tuning" ] && SOH_TUNING=0
+echo "tuning: ${SOH_TUNING:-1}"
+for g in /sys/devices/system/cpu/cpufreq/policy*/scaling_governor; do
+	[ -f "$g" ] && echo "cpu $(basename "$(dirname "$g")"): $(cat "$g" 2>/dev/null) $(cat "$(dirname "$g")/scaling_cur_freq" 2>/dev/null) kHz"
+done
+if [ "${SOH_TUNING:-1}" != 0 ]; then
+	sync
+	echo 3 > /proc/sys/vm/drop_caches 2>/dev/null
+	echo 1 > /proc/sys/vm/compact_memory 2>/dev/null
+fi
+echo "memory before start: $(awk '/MemAvailable/ {print $2" kB available"}' /proc/meminfo)"
 
 echo "starting soh.elf"
-run_elf ./soh.elf
+if [ -x ./soh.elf ]; then
+	nice -n -19 ./soh.elf &
+else
+	nice -n -19 /lib/ld-linux-aarch64.so.1 ./soh.elf &
+fi
+GAME_PID=$!
+# hang-proof quit: Select+Start held for 2 s ends the game even if it stopped responding
+WATCH_PID=""
+if [ -f ./padwatch ]; then
+	run_elf ./padwatch "$GAME_PID" &
+	WATCH_PID=$!
+fi
+wait "$GAME_PID"
 rc=$?
 echo "soh.elf exit code: $rc"
+[ -n "$WATCH_PID" ] && kill "$WATCH_PID" 2>/dev/null
 
-[ -n "$OLD_GOV" ] && echo "$OLD_GOV" > "$GOV" 2>/dev/null
 sync
 exit 0

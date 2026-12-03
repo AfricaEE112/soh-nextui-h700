@@ -17,8 +17,9 @@ cp "$HERE/packaging/pak/README.txt" "$PAK/"
 cp "$BUILD/soh/soh.elf" "$PAK/soh.elf"
 cp "$BUILD/soh-torch" "$PAK/soh-torch"
 cp "$PAKUNZIP" "$PAK/pakunzip"
-"$STRIP" "$PAK/soh.elf" "$PAK/soh-torch" "$PAK/pakunzip"
-chmod +x "$PAK/launch.sh" "$PAK/soh.elf" "$PAK/soh-torch" "$PAK/pakunzip"
+cp "$(dirname "$PAKUNZIP")/padwatch" "$PAK/padwatch"
+"$STRIP" "$PAK/soh.elf" "$PAK/soh-torch" "$PAK/pakunzip" "$PAK/padwatch"
+chmod +x "$PAK/launch.sh" "$PAK/soh.elf" "$PAK/soh-torch" "$PAK/pakunzip" "$PAK/padwatch"
 cp "$SOHO2R" "$PAK/soh.o2r"
 # extraction descriptions as one zip (20k small files are slow to copy to FAT32);
 # the game itself only needs the assets/ folder to exist

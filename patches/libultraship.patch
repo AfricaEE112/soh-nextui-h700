@@ -12,6 +12,34 @@ index 02301f1..7a6cb89 100644
  else()
      target_link_libraries(ImGui PUBLIC ${OPENGL_opengl_LIBRARY})
  endif()
+diff --git a/include/fast/FrameStats.h b/include/fast/FrameStats.h
+new file mode 100644
+index 0000000..01ec55f
+--- /dev/null
++++ b/include/fast/FrameStats.h
+@@ -0,0 +1,22 @@
++#pragma once
++// Counters for performance logs on handhelds: filled by the window backend and the GL
++// renderer, read and reset by the game every few seconds. Single-threaded use (render thread).
++#include <cstdint>
++
++struct LusFrameStats {
++    static constexpr uint32_t kMaxIntervals = 4096;
++    uint32_t frames = 0;     // swapped frames
++    float workMs = 0;        // time from previous swap to this one, minus pacing sleep (game + render work)
++    float workMaxMs = 0;
++    float sleepMs = 0;       // frame pacing sleep (spare time)
++    float swapMs = 0;        // SDL_GL_SwapWindow (GPU finishing / display)
++    float swapMaxMs = 0;
++    uint32_t over33 = 0;     // frame intervals above 33.4 ms
++    uint32_t over50 = 0;     // frame intervals above 50.1 ms
++    uint32_t nIntervals = 0;
++    float intervals[kMaxIntervals];
++    uint32_t shaderCacheLoads = 0;
++    uint32_t shaderCompiles = 0;
++};
++
++extern LusFrameStats gLusFrameStats;
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
 index 45989b6..3a0cd34 100644
 --- a/src/CMakeLists.txt
@@ -27,10 +55,15 @@ index 45989b6..3a0cd34 100644
      if (CMAKE_SYSTEM_NAME STREQUAL "Android")
          find_library(OPENGLES_LIBRARY GLESv3)
 diff --git a/src/fast/backends/gfx_opengl.cpp b/src/fast/backends/gfx_opengl.cpp
-index ad9b1dd..d2bd3fb 100644
+index ad9b1dd..a86489d 100644
 --- a/src/fast/backends/gfx_opengl.cpp
 +++ b/src/fast/backends/gfx_opengl.cpp
-@@ -412,38 +412,106 @@ ShaderProgram* GfxRenderingAPIOGL::CreateAndLoadNewShader(uint64_t shader_id0, u
+@@ -1,3 +1,4 @@
++#include "fast/FrameStats.h"
+ #include "ship/window/Window.h"
+ #ifdef ENABLE_OPENGL
+ 
+@@ -412,38 +413,109 @@ ShaderProgram* GfxRenderingAPIOGL::CreateAndLoadNewShader(uint64_t shader_id0, u
      const GLint lengths[2] = { (GLint)vs_buf.size(), (GLint)fs_buf.size() };
      GLint success;
  
@@ -83,12 +116,15 @@ index ad9b1dd..d2bd3fb 100644
 +                    glDeleteProgram(shader_program);
 +                    shader_program = 0;
 +                    remove(cachePath.c_str());
++                } else {
++                    gLusFrameStats.shaderCacheLoads++;
 +                }
 +            }
 +        }
      }
 +#endif
 +    if (shader_program == 0) {
++        gLusFrameStats.shaderCompiles++;
 +        GLuint vertex_shader = glCreateShader(GL_VERTEX_SHADER);
 +        glShaderSource(vertex_shader, 1, &sources[0], &lengths[0]);
 +        glCompileShader(vertex_shader);
@@ -166,6 +202,56 @@ index ad9b1dd..d2bd3fb 100644
  
      size_t cnt = 0;
  
+diff --git a/src/fast/backends/gfx_sdl2.cpp b/src/fast/backends/gfx_sdl2.cpp
+index 15c5415..d19e1fb 100644
+--- a/src/fast/backends/gfx_sdl2.cpp
++++ b/src/fast/backends/gfx_sdl2.cpp
+@@ -3,6 +3,8 @@
+ #include <stdio.h>
+ 
+ #include "fast/Fast3dWindow.h"
++#include "fast/FrameStats.h"
++#include <algorithm>
+ 
+ #ifdef __MINGW32__
+ #define FOR_WINDOWS 1
+@@ -746,8 +748,36 @@ void GfxWindowBackendSDL2::SwapBuffersBegin() {
+         SDL_RenderSetVSync(mRenderer, mVsyncEnabled ? 1 : 0);
+     }
+ 
++    static uint64_t lastEnd = 0;
++    const double perMs = SDL_GetPerformanceFrequency() / 1000.0;
++    const uint64_t t0 = SDL_GetPerformanceCounter();
+     SyncFramerateWithTime();
++    const uint64_t t1 = SDL_GetPerformanceCounter();
+     SDL_GL_SwapWindow(mWnd);
++    const uint64_t t2 = SDL_GetPerformanceCounter();
++
++    LusFrameStats& st = gLusFrameStats;
++    if (lastEnd != 0) {
++        const float work = (float)((t0 - lastEnd) / perMs);
++        const float swap = (float)((t2 - t1) / perMs);
++        const float interval = (float)((t2 - lastEnd) / perMs);
++        st.frames++;
++        st.workMs += work;
++        st.workMaxMs = std::max(st.workMaxMs, work);
++        st.sleepMs += (float)((t1 - t0) / perMs);
++        st.swapMs += swap;
++        st.swapMaxMs = std::max(st.swapMaxMs, swap);
++        if (interval > 33.4f) {
++            st.over33++;
++        }
++        if (interval > 50.1f) {
++            st.over50++;
++        }
++        if (st.nIntervals < LusFrameStats::kMaxIntervals) {
++            st.intervals[st.nIntervals++] = interval;
++        }
++    }
++    lastEnd = t2;
+ }
+ 
+ void GfxWindowBackendSDL2::SwapBuffersEnd() {
 diff --git a/src/ship/window/gui/Gui.cpp b/src/ship/window/gui/Gui.cpp
 index 1f9279b..5e172a0 100644
 --- a/src/ship/window/gui/Gui.cpp

@@ -68,7 +68,10 @@ ROM translation patches can be turned into mods with [`tools/translation`](tools
 - on-disk GLES program binary cache (`SOH_SHADER_CACHE`) — Mali compiles shaders slowly, so NPCs
   appearing for the first time no longer stutter on later runs;
 - GLES header path fix and a static SDL2_net target for the cross build;
-- a performance line in `log.txt` every 10 s (game/drawn fps, slowest tick, RAM, CPU MHz, temperature).
+- performance lines in `log.txt` every 10 s: game/drawn fps, frame-time percentiles, frames over 33/50 ms,
+  work/spare/swap time per frame, game logic per tick, CPU per core, RAM, temperatures, GPU clock, battery,
+  shader cache hits;
+- `padwatch`: holding Select+Start for 2 s ends the game even if it stopped responding.
 
 ## Building
 

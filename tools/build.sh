@@ -143,9 +143,10 @@ if ! is_done cross; then
 	done_step cross
 fi
 
-# ------------------------------------------------------------ 7. pakunzip
+# ------------------------------------------------- 7. pakunzip and padwatch
 "$ZCC" -O2 -I"$PREFIX/include" "$ROOT/tools/pakunzip/pakunzip.c" "$PREFIX/lib/libzip.a" "$PREFIX/lib/libz.a" \
 	-o "$WORK/pakunzip"
+"$ZCC" -O2 "$ROOT/tools/padwatch/padwatch.c" -o "$WORK/padwatch"
 
 # ------------------------------------------------------------- 8. package
 log "packaging"
